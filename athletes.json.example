@@ -1,0 +1,10 @@
+{
+  "athletes": {
+    "deportista1": {
+      "athlete_id": "i12345",
+      "api_key": "your_api_key_here",
+      "name": "Nombre del Deportista",
+      "description": "Descripción opcional"
+    }
+  }
+}

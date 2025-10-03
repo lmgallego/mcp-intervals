@@ -1,794 +1,824 @@
-"""
-Intervals.icu MCP Server
-
-This module implements a Model Context Protocol (MCP) server for connecting
-Claude with the Intervals.icu API. It provides tools for retrieving and managing
-athlete data, including activities, events, workouts, and wellness metrics.
-
-Main Features:
-    - Activity retrieval and detailed analysis
-    - Event management (races, workouts, calendar items)
-    - Wellness data tracking and visualization
-    - Error handling with user-friendly messages
-    - Configurable parameters with environment variable support
-
-Usage:
-    This server is designed to be run as a standalone script and exposes several MCP tools
-    for use with Claude Desktop or other MCP-compatible clients. The server loads configuration
-    from environment variables (optionally via a .env file) and communicates with the Intervals.icu API.
-
-    To run the server:
-        $ python src/intervals_mcp_server/server.py
-
-    MCP tools provided:
-        - get_activities
-        - get_activity_details
-        - get_events
-        - get_event_by_id
-        - get_wellness_data
-        - get_activity_intervals
-        - add_events
-
-    See the README for more details on configuration and usage.
-"""
-
-from json import JSONDecodeError
+import asyncio
+import base64
+import json
 import logging
 import os
-import re
-from contextlib import asynccontextmanager
+from collections.abc import Sequence
 from datetime import datetime, timedelta
-from http import HTTPStatus
-from typing import Any
-import json
+from pathlib import Path
 
-import httpx  # pylint: disable=import-error
-from mcp.server.fastmcp import FastMCP  # pylint: disable=import-error
+import httpx
+from mcp.server import Server
+from mcp.types import Resource, TextContent, Tool
+from pydantic import AnyUrl
 
-# Import formatting utilities
-from intervals_mcp_server.utils.formatting import (
-    format_activity_summary,
-    format_event_details,
-    format_event_summary,
-    format_intervals,
-    format_wellness_entry,
-)
+# Configuración de logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("intervals-mcp-server")
 
-from intervals_mcp_server.utils.types import WorkoutDoc
+# Cargar configuración de atletas
+ATHLETES_CONFIG_PATH = Path(__file__).parent.parent.parent / "athletes.json"
 
-# Try to load environment variables from .env file if it exists
-try:
-    from dotenv import load_dotenv
-
-    _ = load_dotenv()
-except ImportError:
-    # python-dotenv not installed, proceed without it
-    pass
-
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    handlers=[logging.StreamHandler()],
-)
-logger = logging.getLogger("intervals_icu_mcp_server")
-
-# Create a single AsyncClient instance for all requests
-httpx_client = httpx.AsyncClient()
-
-
-@asynccontextmanager
-async def lifespan(_app: FastMCP):
-    """
-    Context manager to ensure the shared httpx client is closed when the server stops.
-
-    Args:
-        _app (FastMCP): The MCP server application instance.
-    """
+def load_athletes_config():
+    """Carga la configuración de atletas desde athletes.json"""
     try:
-        yield
-    finally:
-        await httpx_client.aclose()
-
-
-# Initialize FastMCP server with custom lifespan
-mcp = FastMCP("intervals-icu", lifespan=lifespan)
-
-# Constants
-INTERVALS_API_BASE_URL = os.getenv("INTERVALS_API_BASE_URL", "https://intervals.icu/api/v1")
-API_KEY = os.getenv("API_KEY", "")  # Provide default empty string
-ATHLETE_ID = os.getenv("ATHLETE_ID", "")  # Default athlete ID from .env
-USER_AGENT = "intervalsicu-mcp-server/1.0"
-
-# Accept athlete IDs that are either all digits or start with 'i' followed by digits
-if not re.fullmatch(r"i?\d+", ATHLETE_ID):
-    raise ValueError(
-        "ATHLETE_ID must be all digits (e.g. 123456) or start with 'i' followed by digits (e.g. i123456)"
-    )
-
-
-def validate_date(date_str: str) -> str:
-    try:
-        datetime.strptime(date_str, "%Y-%m-%d")
-        return date_str
-    except ValueError:
-        raise ValueError("Invalid date format. Please use YYYY-MM-DD.")
-
-
-def _get_error_message(error_code: int, error_text: str) -> str:
-    """Return a user-friendly error message for a given HTTP status code."""
-    error_messages = {
-        HTTPStatus.UNAUTHORIZED: f"{HTTPStatus.UNAUTHORIZED.value} {HTTPStatus.UNAUTHORIZED.phrase}: Please check your API key.",
-        HTTPStatus.FORBIDDEN: f"{HTTPStatus.FORBIDDEN.value} {HTTPStatus.FORBIDDEN.phrase}: You may not have permission to access this resource.",
-        HTTPStatus.NOT_FOUND: f"{HTTPStatus.NOT_FOUND.value} {HTTPStatus.NOT_FOUND.phrase}: The requested endpoint or ID doesn't exist.",
-        HTTPStatus.UNPROCESSABLE_ENTITY: f"{HTTPStatus.UNPROCESSABLE_ENTITY.value} {HTTPStatus.UNPROCESSABLE_ENTITY.phrase}: The server couldn't process the request (invalid parameters or unsupported operation).",
-        HTTPStatus.TOO_MANY_REQUESTS: f"{HTTPStatus.TOO_MANY_REQUESTS.value} {HTTPStatus.TOO_MANY_REQUESTS.phrase}: Too many requests in a short time period.",
-        HTTPStatus.INTERNAL_SERVER_ERROR: f"{HTTPStatus.INTERNAL_SERVER_ERROR.value} {HTTPStatus.INTERNAL_SERVER_ERROR.phrase}: The Intervals.icu server encountered an internal error.",
-        HTTPStatus.SERVICE_UNAVAILABLE: f"{HTTPStatus.SERVICE_UNAVAILABLE.value} {HTTPStatus.SERVICE_UNAVAILABLE.phrase}: The Intervals.icu server might be down or undergoing maintenance.",
-    }
-    try:
-        status = HTTPStatus(error_code)
-        return error_messages.get(status, error_text)
-    except ValueError:
-        return error_text
-
-
-async def make_intervals_request(
-    url: str,
-    api_key: str | None = None,
-    params: dict[str, Any] | None = None,
-    method: str = "GET",
-    data: dict[str, Any] | None = None,
-) -> dict[str, Any] | list[dict[str, Any]]:
-    """
-    Make a request to the Intervals.icu API with proper error handling.
-
-    Args:
-        url (str): The API endpoint path (e.g., '/athlete/{id}/activities').
-        api_key (str | None): Optional API key to use for authentication. Defaults to the global API_KEY.
-        params (dict[str, Any] | None): Optional query parameters for the request.
-        method (str): HTTP method to use (GET, POST, etc.). Defaults to GET.
-        data (dict[str, Any] | None): Optional data to send in the request body.
-
-    Returns:
-        dict[str, Any] | list[dict[str, Any]]: The parsed JSON response from the API, or an error dict.
-    """
-    headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
-
-    if method in ["POST", "PUT"]:
-        headers["Content-Type"] = "application/json"
-
-    # Use provided api_key or fall back to global API_KEY
-    key_to_use = api_key if api_key is not None else API_KEY
-    if not key_to_use:
-        logger.error("No API key provided for request to: %s", url)
-        return {
-            "error": True,
-            "message": "API key is required. Set API_KEY env var or pass api_key",
-        }
-
-    auth = httpx.BasicAuth("API_KEY", key_to_use)
-    full_url = f"{INTERVALS_API_BASE_URL}{url}"
-
-    try:
-        if method == "POST" and data is not None:
-            response = await httpx_client.request(
-                method=method,
-                url=full_url,
-                headers=headers,
-                params=params,
-                auth=auth,
-                timeout=30.0,
-                content=json.dumps(data),
-            )
-        else:
-            response = await httpx_client.request(
-                method=method,
-                url=full_url,
-                headers=headers,
-                params=params,
-                auth=auth,
-                timeout=30.0,
-            )
-        try:
-            response_data = response.json() if response.content else {}
-        except JSONDecodeError:
-            logger.error("Invalid JSON in response from: %s", full_url)
-            return {"error": True, "message": "Invalid JSON in response"}
-        _ = response.raise_for_status()
-        return response_data
-    except httpx.HTTPStatusError as e:
-        error_code = e.response.status_code
-        error_text = e.response.text
-
-        logger.error("HTTP error: %s - %s", error_code, error_text)
-
-        return {
-            "error": True,
-            "status_code": error_code,
-            "message": _get_error_message(error_code, error_text),
-        }
-    except httpx.RequestError as e:
-        logger.error("Request error: %s", str(e))
-        return {"error": True, "message": f"Request error: {str(e)}"}
-    except httpx.HTTPError as e:
-        logger.error("HTTP client error: %s", str(e))
-        return {"error": True, "message": f"HTTP client error: {str(e)}"}
-
-
-# ----- MCP Tool Implementations ----- #
-
-
-def _parse_activities_from_result(result: Any) -> list[dict[str, Any]]:
-    """Extract a list of activity dictionaries from the API result."""
-    activities: list[dict[str, Any]] = []
-
-    if isinstance(result, list):
-        activities = [item for item in result if isinstance(item, dict)]
-    elif isinstance(result, dict):
-        # Result is a single activity or a container
-        for _key, value in result.items():
-            if isinstance(value, list):
-                activities = [item for item in value if isinstance(item, dict)]
-                break
-        # If no list was found but the dict has typical activity fields, treat it as a single activity
-        if not activities and any(key in result for key in ["name", "startTime", "distance"]):
-            activities = [result]
-
-    return activities
-
-
-def _filter_named_activities(activities: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Filter out unnamed activities from the list."""
-    return [
-        activity
-        for activity in activities
-        if activity.get("name") and activity.get("name") != "Unnamed"
-    ]
-
-
-async def _fetch_more_activities(
-    athlete_id: str,
-    start_date: str,
-    api_key: str | None,
-    api_limit: int,
-) -> list[dict[str, Any]]:
-    """Fetch additional activities from an earlier date range."""
-    oldest_date = datetime.fromisoformat(start_date)
-    older_start_date = (oldest_date - timedelta(days=60)).strftime("%Y-%m-%d")
-    older_end_date = (oldest_date - timedelta(days=1)).strftime("%Y-%m-%d")
-
-    if older_start_date >= older_end_date:
-        return []
-
-    more_params = {
-        "oldest": older_start_date,
-        "newest": older_end_date,
-        "limit": api_limit,
-    }
-    more_result = await make_intervals_request(
-        url=f"/athlete/{athlete_id}/activities",
-        api_key=api_key,
-        params=more_params,
-    )
-
-    if isinstance(more_result, list):
-        return _filter_named_activities(more_result)
-    return []
-
-
-def _format_activities_response(
-    activities: list[dict[str, Any]],
-    athlete_id: str,
-    include_unnamed: bool,
-) -> str:
-    """Format the activities response based on the results."""
-    if not activities:
-        if include_unnamed:
-            return (
-                f"No valid activities found for athlete {athlete_id} in the specified date range."
-            )
-        return f"No named activities found for athlete {athlete_id} in the specified date range. Try with include_unnamed=True to see all activities."
-
-    # Format the output
-    activities_summary = "Activities:\n\n"
-    for activity in activities:
-        if isinstance(activity, dict):
-            activities_summary += format_activity_summary(activity) + "\n"
-        else:
-            activities_summary += f"Invalid activity format: {activity}\n\n"
-
-    return activities_summary
-
-
-@mcp.tool()
-async def get_activities(  # pylint: disable=too-many-arguments,too-many-return-statements,too-many-branches,too-many-positional-arguments
-    athlete_id: str | None = None,
-    api_key: str | None = None,
-    start_date: str | None = None,
-    end_date: str | None = None,
-    limit: int = 10,
-    include_unnamed: bool = False,
-) -> str:
-    """Get a list of activities for an athlete from Intervals.icu
-
-    Args:
-        athlete_id: The Intervals.icu athlete ID (optional, will use ATHLETE_ID from .env if not provided)
-        api_key: The Intervals.icu API key (optional, will use API_KEY from .env if not provided)
-        start_date: Start date in YYYY-MM-DD format (optional, defaults to 30 days ago)
-        end_date: End date in YYYY-MM-DD format (optional, defaults to today)
-        limit: Maximum number of activities to return (optional, defaults to 10)
-        include_unnamed: Whether to include unnamed activities (optional, defaults to False)
-    """
-    # Use provided athlete_id or fall back to global ATHLETE_ID
-    athlete_id_to_use = athlete_id if athlete_id is not None else ATHLETE_ID
-    if not athlete_id_to_use:
-        return "Error: No athlete ID provided and no default ATHLETE_ID found in environment variables."
-
-    # Parse date parameters
-    if not start_date:
-        start_date = (datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d")
-    if not end_date:
-        end_date = datetime.now().strftime("%Y-%m-%d")
-
-    # Fetch more activities if we need to filter out unnamed ones
-    api_limit = limit * 3 if not include_unnamed else limit
-
-    # Call the Intervals.icu API
-    params = {"oldest": start_date, "newest": end_date, "limit": api_limit}
-    result = await make_intervals_request(
-        url=f"/athlete/{athlete_id_to_use}/activities", api_key=api_key, params=params
-    )
-
-    # Check for error
-    if isinstance(result, dict) and "error" in result:
-        error_message = result.get("message", "Unknown error")
-        return f"Error fetching activities: {error_message}"
-
-    if not result:
-        return f"No activities found for athlete {athlete_id_to_use} in the specified date range."
-
-    # Parse activities from result
-    activities = _parse_activities_from_result(result)
-
-    if not activities:
-        return f"No valid activities found for athlete {athlete_id_to_use} in the specified date range."
-
-    # Filter and fetch more if needed
-    if not include_unnamed:
-        activities = _filter_named_activities(activities)
-
-        # If we don't have enough named activities, try to fetch more
-        if len(activities) < limit:
-            more_activities = await _fetch_more_activities(
-                athlete_id_to_use, start_date, api_key, api_limit
-            )
-            activities.extend(more_activities)
-
-    # Limit to requested count
-    activities = activities[:limit]
-
-    return _format_activities_response(activities, athlete_id_to_use, include_unnamed)
-
-
-@mcp.tool()
-async def get_activity_details(activity_id: str, api_key: str | None = None) -> str:
-    """Get detailed information for a specific activity from Intervals.icu
-
-    Args:
-        activity_id: The Intervals.icu activity ID
-        api_key: The Intervals.icu API key (optional, will use API_KEY from .env if not provided)
-    """
-    # Call the Intervals.icu API
-    result = await make_intervals_request(url=f"/activity/{activity_id}", api_key=api_key)
-
-    if isinstance(result, dict) and "error" in result:
-        error_message = result.get("message", "Unknown error")
-        return f"Error fetching activity details: {error_message}"
-
-    # Format the response
-    if not result:
-        return f"No details found for activity {activity_id}."
-
-    # If result is a list, use the first item if available
-    activity_data = result[0] if isinstance(result, list) and result else result
-    if not isinstance(activity_data, dict):
-        return f"Invalid activity format for activity {activity_id}."
-
-    # Return a more detailed view of the activity
-    detailed_view = format_activity_summary(activity_data)
-
-    # Add additional details if available
-    if "zones" in activity_data:
-        zones = activity_data["zones"]
-        detailed_view += "\nPower Zones:\n"
-        for zone in zones.get("power", []):
-            detailed_view += f"Zone {zone.get('number')}: {zone.get('secondsInZone')} seconds\n"
-
-        detailed_view += "\nHeart Rate Zones:\n"
-        for zone in zones.get("hr", []):
-            detailed_view += f"Zone {zone.get('number')}: {zone.get('secondsInZone')} seconds\n"
-
-    return detailed_view
-
-
-@mcp.tool()
-async def get_activity_intervals(activity_id: str, api_key: str | None = None) -> str:
-    """Get interval data for a specific activity from Intervals.icu
-
-    This endpoint returns detailed metrics for each interval in an activity, including power, heart rate,
-    cadence, speed, and environmental data. It also includes grouped intervals if applicable.
-
-    Args:
-        activity_id: The Intervals.icu activity ID
-        api_key: The Intervals.icu API key (optional, will use API_KEY from .env if not provided)
-    """
-    # Call the Intervals.icu API
-    result = await make_intervals_request(url=f"/activity/{activity_id}/intervals", api_key=api_key)
-
-    if isinstance(result, dict) and "error" in result:
-        error_message = result.get("message", "Unknown error")
-        return f"Error fetching intervals: {error_message}"
-
-    # Format the response
-    if not result:
-        return f"No interval data found for activity {activity_id}."
-
-    # If the result is empty or doesn't contain expected fields
-    if not isinstance(result, dict) or not any(
-        key in result for key in ["icu_intervals", "icu_groups"]
-    ):
-        return f"No interval data or unrecognized format for activity {activity_id}."
-
-    # Format the intervals data
-    return format_intervals(result)
-
-
-@mcp.tool()
-async def get_events(
-    athlete_id: str | None = None,
-    api_key: str | None = None,
-    start_date: str | None = None,
-    end_date: str | None = None,
-) -> str:
-    """Get events for an athlete from Intervals.icu
-
-    Args:
-        athlete_id: The Intervals.icu athlete ID (optional, will use ATHLETE_ID from .env if not provided)
-        api_key: The Intervals.icu API key (optional, will use API_KEY from .env if not provided)
-        start_date: Start date in YYYY-MM-DD format (optional, defaults to today)
-        end_date: End date in YYYY-MM-DD format (optional, defaults to 30 days from today)
-    """
-    # Use provided athlete_id or fall back to global ATHLETE_ID
-    athlete_id_to_use = athlete_id if athlete_id is not None else ATHLETE_ID
-    if not athlete_id_to_use:
-        return "Error: No athlete ID provided and no default ATHLETE_ID found in environment variables."
-
-    # Parse date parameters
-    if not start_date:
-        start_date = datetime.now().strftime("%Y-%m-%d")
-    if not end_date:
-        end_date = (datetime.now() + timedelta(days=30)).strftime("%Y-%m-%d")
-
-    # Call the Intervals.icu API
-    params = {"oldest": start_date, "newest": end_date}
-
-    result = await make_intervals_request(
-        url=f"/athlete/{athlete_id_to_use}/events", api_key=api_key, params=params
-    )
-
-    if isinstance(result, dict) and "error" in result:
-        error_message = result.get("message", "Unknown error")
-        return f"Error fetching events: {error_message}"
-
-    # Format the response
-    if not result:
-        return f"No events found for athlete {athlete_id_to_use} in the specified date range."
-
-    # Ensure result is a list
-    events = result if isinstance(result, list) else []
-
-    if not events:
-        return f"No events found for athlete {athlete_id_to_use} in the specified date range."
-
-    events_summary = "Events:\n\n"
-    for event in events:
-        if not isinstance(event, dict):
-            continue
-
-        events_summary += format_event_summary(event) + "\n\n"
-
-    return events_summary
-
-
-@mcp.tool()
-async def get_event_by_id(
-    event_id: str,
-    athlete_id: str | None = None,
-    api_key: str | None = None,
-) -> str:
-    """Get detailed information for a specific event from Intervals.icu
-
-    Args:
-        event_id: The Intervals.icu event ID
-        athlete_id: The Intervals.icu athlete ID (optional, will use ATHLETE_ID from .env if not provided)
-        api_key: The Intervals.icu API key (optional, will use API_KEY from .env if not provided)
-    """
-    # Use provided athlete_id or fall back to global ATHLETE_ID
-    athlete_id_to_use = athlete_id if athlete_id is not None else ATHLETE_ID
-    if not athlete_id_to_use:
-        return "Error: No athlete ID provided and no default ATHLETE_ID found in environment variables."
-
-    # Call the Intervals.icu API
-    result = await make_intervals_request(
-        url=f"/athlete/{athlete_id_to_use}/event/{event_id}", api_key=api_key
-    )
-
-    if isinstance(result, dict) and "error" in result:
-        error_message = result.get("message", "Unknown error")
-        return f"Error fetching event details: {error_message}"
-
-    # Format the response
-    if not result:
-        return f"No details found for event {event_id}."
-
-    if not isinstance(result, dict):
-        return f"Invalid event format for event {event_id}."
-
-    return format_event_details(result)
-
-
-@mcp.tool()
-async def get_wellness_data(
-    athlete_id: str | None = None,
-    api_key: str | None = None,
-    start_date: str | None = None,
-    end_date: str | None = None,
-) -> str:
-    """Get wellness data for an athlete from Intervals.icu
-
-    Args:
-        athlete_id: The Intervals.icu athlete ID (optional, will use ATHLETE_ID from .env if not provided)
-        api_key: The Intervals.icu API key (optional, will use API_KEY from .env if not provided)
-        start_date: Start date in YYYY-MM-DD format (optional, defaults to 30 days ago)
-        end_date: End date in YYYY-MM-DD format (optional, defaults to today)
-    """
-    # Use provided athlete_id or fall back to global ATHLETE_ID
-    athlete_id_to_use = athlete_id if athlete_id is not None else ATHLETE_ID
-    if not athlete_id_to_use:
-        return "Error: No athlete ID provided and no default ATHLETE_ID found in environment variables."
-
-    # Parse date parameters
-    if not start_date:
-        start_date = (datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d")
-    if not end_date:
-        end_date = datetime.now().strftime("%Y-%m-%d")
-
-    # Call the Intervals.icu API
-    params = {"oldest": start_date, "newest": end_date}
-
-    result = await make_intervals_request(
-        url=f"/athlete/{athlete_id_to_use}/wellness", api_key=api_key, params=params
-    )
-
-    if isinstance(result, dict) and "error" in result:
-        return f"Error fetching wellness data: {result.get('message')}"
-
-    # Format the response
-    if not result:
-        return (
-            f"No wellness data found for athlete {athlete_id_to_use} in the specified date range."
-        )
-
-    wellness_summary = "Wellness Data:\n\n"
-
-    # Handle both list and dictionary responses
-    if isinstance(result, dict):
-        for date_str, data in result.items():
-            # Add the date to the data dictionary if it's not already present
-            if isinstance(data, dict) and "date" not in data:
-                data["date"] = date_str
-            wellness_summary += format_wellness_entry(data) + "\n\n"
-    elif isinstance(result, list):
-        for entry in result:
-            if isinstance(entry, dict):
-                wellness_summary += format_wellness_entry(entry) + "\n\n"
-
-    return wellness_summary
-
-
-def _resolve_workout_type(name: str | None, workout_type: str | None) -> str:
-    """Determine the workout type based on the name and provided value."""
-    if workout_type:
-        return workout_type
-    name_lower = name.lower() if name else ""
-    mapping = [
-        ("Ride", ["bike", "cycle", "cycling", "ride"]),
-        ("Run", ["run", "running", "jog", "jogging"]),
-        ("Swim", ["swim", "swimming", "pool"]),
-        ("Walk", ["walk", "walking", "hike", "hiking"]),
-        ("Row", ["row", "rowing"]),
-    ]
-    for workout, keywords in mapping:
-        if any(keyword in name_lower for keyword in keywords):
-            return workout
-    return "Ride"  # Default
-
-
-@mcp.tool()
-async def delete_event(
-    event_id: str,
-    athlete_id: str | None = None,
-    api_key: str | None = None,
-) -> str:
-    """Delete event for an athlete from Intervals.icu
-    Args:
-        athlete_id: The Intervals.icu athlete ID (optional, will use ATHLETE_ID from .env if not provided)
-        api_key: The Intervals.icu API key (optional, will use API_KEY from .env if not provided)
-        event_id: The Intervals.icu event ID
-    """
-    athlete_id_to_use = athlete_id if athlete_id is not None else ATHLETE_ID
-    if not athlete_id_to_use:
-        return "Error: No athlete ID provided and no default ATHLETE_ID found in environment variables."
-    if not event_id:
-        return "Error: No event ID provided."
-    result = await make_intervals_request(
-        url=f"/athlete/{athlete_id_to_use}/events/{event_id}", api_key=api_key, method="DELETE"
-    )
-    if isinstance(result, dict) and "error" in result:
-        return f"Error deleting event: {result.get('message')}"
-    return json.dumps(result, indent=2)
-
-
-@mcp.tool()
-async def delete_events_by_date_range(
-    start_date: str,
-    end_date: str,
-    athlete_id: str | None = None,
-    api_key: str | None = None,
-) -> str:
-    """Delete events for an athlete from Intervals.icu in the specified date range.
-
-    Args:
-        athlete_id: The Intervals.icu athlete ID (optional, will use ATHLETE_ID from .env if not provided)
-        api_key: The Intervals.icu API key (optional, will use API_KEY from .env if not provided)
-        start_date: Start date in YYYY-MM-DD format
-        end_date: End date in YYYY-MM-DD format
-    """
-    athlete_id_to_use = athlete_id if athlete_id is not None else ATHLETE_ID
-    if not athlete_id_to_use:
-        return "Error: No athlete ID provided and no default ATHLETE_ID found in environment variables."
-    params = {"oldest": validate_date(start_date), "newest": validate_date(end_date)}
-    result = await make_intervals_request(
-        url=f"/athlete/{athlete_id_to_use}/events", api_key=api_key, params=params
-    )
-    if isinstance(result, dict) and "error" in result:
-        return f"Error deleting events: {result.get('message')}"
-    events = result if isinstance(result, list) else []
-    failed_events = []
-    for event in events:
-        result = await make_intervals_request(
-            url=f"/athlete/{athlete_id_to_use}/events/{event.get('id')}", api_key=api_key, method="DELETE"
-        )
-        if isinstance(result, dict) and "error" in result:
-            failed_events.append(event.get('id'))
-    return f"Deleted {len(events) - len(failed_events)} events. Failed to delete {len(failed_events)} events: {failed_events}" 
-
-
-@mcp.tool()
-async def add_or_update_event(
-    workout_type: str,
-    name: str,
-    athlete_id: str | None = None,
-    api_key: str | None = None,
-    event_id: str | None = None,
-    start_date: str | None = None,
-    workout_doc: WorkoutDoc | None = None,
-    moving_time: int | None = None,
-    distance: int | None = None,
-) -> str:
-    """Post event for an athlete to Intervals.icu this follows the event api from intervals.icu
-    If event_id is provided, the event will be updated instead of created.
-
-    Args:
-        athlete_id: The Intervals.icu athlete ID (optional, will use ATHLETE_ID from .env if not provided)
-        api_key: The Intervals.icu API key (optional, will use API_KEY from .env if not provided)
-        event_id: The Intervals.icu event ID (optional, will use event_id from .env if not provided)
-        start_date: Start date in YYYY-MM-DD format (optional, defaults to today)
-        name: Name of the activity
-        workout_doc: steps as a list of Step objects (optional, but necessary to define workout steps)
-        workout_type: Workout type (e.g. Ride, Run, Swim, Walk, Row)
-        moving_time: Total expected moving time of the workout in seconds (optional)
-        distance: Total expected distance of the workout in meters (optional)
-    
-    Example:
-        "workout_doc": {
-            "description": "High-intensity workout for increasing VO2 max",
-            "steps": [
-                {"power": {"value": "80", "units": "%ftp"}, "duration": "900", "warmup": true},
-                {"reps": 2, "text": "High-intensity intervals", "steps": [
-                    {"power": {"value": "110", "units": "%ftp"}, "distance": "500", "text": "High-intensity"},
-                    {"power": {"value": "80", "units": "%ftp"}, "duration": "90", "text": "Recovery"}
-                ]},
-                {"power": {"value": "80", "units": "%ftp"}, "duration": "600", "cooldown": true}
-                {"text": ""}, # Add comments or blank lines for readability
-            ]
-        }
-    
-    Step properties:
-        distance: Distance of step in meters
-            {"distance": "5000"}
-        duration: Duration of step in seconds
-            {"duration": "1800"}
-        power/hr/pace/cadence: Define step intensity
-            Percentage of FTP: {"power": {"value": "80", "units": "%ftp"}}
-            Absolute power: {"power": {"value": "200", "units": "w"}}
-            Heart rate: {"hr": {"value": "75", "units": "%hr"}}
-            Heart rate (LTHR): {"hr": {"value": "85", "units": "%lthr"}}
-            Cadence: {"cadence": {"value": "90", "units": "rpm"}}
-            Pace by ftp: {"pace": {"value": "80", "units": "%pace"}}
-            Pace by zone: {"pace": {"value": "Z2", "units": "pace_zone"}}
-            Zone by power: {"power": {"value": "Z2", "units": "power_zone"}}
-            Zone by heart rate: {"hr": {"value": "Z2", "units": "hr_zone"}}
-        Ranges: Specify ranges for power, heart rate, or cadence:
-            {"power": {"start": "80", "end": "90", "units": "%ftp"}}
-        Ramps: Instead of a range, indicate a gradual change in intensity (useful for ERG workouts):
-            {"ramp": True, "power": {"start": "80", "end": "90", "units": "%ftp"}}
-        Repeats: include the reps property and add nested steps
-            {"reps": 3,
-            "steps": [
-                {"power": {"value": "110", "units": "%ftp"}, "distance": "500", "text": "High-intensity"},
-                {"power": {"value": "80", "units": "%ftp"}, "duration": "90", "text": "Recovery"}
-            ]}
-        Free Ride: Include free to indicate a segment without ERG control, optionally with a suggested power range:
-            {"free": true, "power": {"value": "80", "units": "%ftp"}}
-        Comments and Labels: Add descriptive text to label steps:
-            {"text": "Warmup"}
-
-    How to use steps:
-        - Set distance or duration as appropriate for step
-        - Use "reps" with nested steps to define repeat intervals (as in example above)
-        - Define one of "power", "hr" or "pace" to define step intensity
-    """
-    message = None
-    athlete_id_to_use = athlete_id if athlete_id is not None else ATHLETE_ID
-    if not athlete_id_to_use:
-        message = "Error: No athlete ID provided and no default ATHLETE_ID found in environment variables."
-    else:
-        if not start_date:
-            start_date = datetime.now().strftime("%Y-%m-%d")
-        try:
-            resolved_workout_type = _resolve_workout_type(name, workout_type)
-            data = {
-                "start_date_local": start_date + "T00:00:00",
-                "category": "WORKOUT",
-                "name": name,
-                "description": str(workout_doc) if workout_doc else None,
-                "type": resolved_workout_type,
-                "moving_time": moving_time,
-                "distance": distance,
+        with open(ATHLETES_CONFIG_PATH, 'r', encoding='utf-8') as f:
+            config = json.load(f)
+            logger.info(f"Configuración de atletas cargada: {len(config['athletes'])} deportistas")
+            return config['athletes']
+    except FileNotFoundError:
+        logger.warning(f"No se encontró {ATHLETES_CONFIG_PATH}, usando variables de entorno")
+        # Fallback a variables de entorno para compatibilidad
+        athlete_id = os.getenv("ATHLETE_ID")
+        api_key = os.getenv("API_KEY")
+        if athlete_id and api_key:
+            return {
+                "default": {
+                    "athlete_id": athlete_id,
+                    "api_key": api_key,
+                    "name": "Atleta Principal"
+                }
             }
-            result = await make_intervals_request(
-                url=f"/athlete/{athlete_id_to_use}/events" +("/"+event_id if event_id else ""),
-                api_key=api_key,
-                data=data,
-                method="PUT" if event_id else "POST",
-            )
-            action = "updated" if event_id else "created"
-            if isinstance(result, dict) and "error" in result:
-                error_message = result.get("message", "Unknown error")
-                message = f"Error {action} event: {error_message}, data used: {data}"
-            elif not result:
-                message = f"No events {action} for athlete {athlete_id_to_use}."
-            elif isinstance(result, dict):
-                message = f"Successfully {action} event: {json.dumps(result, indent=2)}"
+        return {}
+    except json.JSONDecodeError as e:
+        logger.error(f"Error al parsear athletes.json: {e}")
+        return {}
+
+# Cargar configuración al inicio
+ATHLETES = load_athletes_config()
+
+# Configuración base de la API
+API_BASE_URL = os.getenv("INTERVALS_API_BASE_URL", "https://intervals.icu/api/v1")
+
+# Inicializar servidor MCP
+server = Server("intervals-mcp-server")
+
+
+def get_athlete_config(athlete_name: str) -> dict:
+    """Obtiene la configuración de un atleta por su nombre"""
+    if athlete_name not in ATHLETES:
+        available = ", ".join(ATHLETES.keys())
+        raise ValueError(
+            f"Atleta '{athlete_name}' no encontrado. "
+            f"Atletas disponibles: {available}"
+        )
+    return ATHLETES[athlete_name]
+
+
+def list_available_athletes() -> str:
+    """Retorna una lista formateada de atletas disponibles"""
+    if not ATHLETES:
+        return "No hay atletas configurados en athletes.json"
+    
+    result = "Atletas disponibles:\n\n"
+    for key, athlete in ATHLETES.items():
+        result += f"• {key}: {athlete['name']}"
+        if 'description' in athlete:
+            result += f" - {athlete['description']}"
+        result += f" (ID: {athlete['athlete_id']})\n"
+    return result
+
+
+@server.list_tools()
+async def list_tools() -> list[Tool]:
+    """Lista todas las herramientas disponibles"""
+    return [
+        Tool(
+            name="list_athletes",
+            description="Lista todos los atletas configurados en el sistema",
+            inputSchema={
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        ),
+        Tool(
+            name="get_activities",
+            description=(
+                "Obtiene una lista de actividades de un atleta desde Intervals.icu. "
+                "Puedes filtrar por rango de fechas y limitar el número de resultados."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "athlete_name": {
+                        "type": "string",
+                        "description": "Nombre del atleta (ej: 'juan', 'maria'). Si solo hay un atleta configurado, es opcional."
+                    },
+                    "start_date": {
+                        "type": "string",
+                        "description": "Fecha de inicio en formato YYYY-MM-DD"
+                    },
+                    "end_date": {
+                        "type": "string",
+                        "description": "Fecha de fin en formato YYYY-MM-DD"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Número máximo de actividades a retornar (default: 10)"
+                    },
+                    "include_unnamed": {
+                        "type": "boolean",
+                        "description": "Incluir actividades sin nombre (default: false)"
+                    }
+                },
+                "required": []
+            }
+        ),
+        Tool(
+            name="get_activity_details",
+            description="Obtiene información detallada de una actividad específica",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "athlete_name": {
+                        "type": "string",
+                        "description": "Nombre del atleta"
+                    },
+                    "activity_id": {
+                        "type": "string",
+                        "description": "ID de la actividad"
+                    }
+                },
+                "required": ["activity_id"]
+            }
+        ),
+        Tool(
+            name="get_activity_intervals",
+            description="Obtiene datos detallados de intervalos de una actividad",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "athlete_name": {
+                        "type": "string",
+                        "description": "Nombre del atleta"
+                    },
+                    "activity_id": {
+                        "type": "string",
+                        "description": "ID de la actividad"
+                    }
+                },
+                "required": ["activity_id"]
+            }
+        ),
+        Tool(
+            name="get_wellness_data",
+            description="Obtiene datos de bienestar (wellness) de un atleta",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "athlete_name": {
+                        "type": "string",
+                        "description": "Nombre del atleta"
+                    },
+                    "start_date": {
+                        "type": "string",
+                        "description": "Fecha de inicio en formato YYYY-MM-DD"
+                    },
+                    "end_date": {
+                        "type": "string",
+                        "description": "Fecha de fin en formato YYYY-MM-DD"
+                    }
+                },
+                "required": []
+            }
+        ),
+        Tool(
+            name="get_events",
+            description="Obtiene eventos (entrenamientos, carreras, etc.) de un atleta",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "athlete_name": {
+                        "type": "string",
+                        "description": "Nombre del atleta"
+                    },
+                    "start_date": {
+                        "type": "string",
+                        "description": "Fecha de inicio en formato YYYY-MM-DD"
+                    },
+                    "end_date": {
+                        "type": "string",
+                        "description": "Fecha de fin en formato YYYY-MM-DD"
+                    }
+                },
+                "required": []
+            }
+        ),
+        Tool(
+            name="get_event_by_id",
+            description="Obtiene detalles de un evento específico",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "athlete_name": {
+                        "type": "string",
+                        "description": "Nombre del atleta"
+                    },
+                    "event_id": {
+                        "type": "string",
+                        "description": "ID del evento"
+                    }
+                },
+                "required": ["event_id"]
+            }
+        ),
+        # ========== NUEVAS FUNCIONALIDADES - FASE 1 ==========
+        Tool(
+            name="get_athlete_summary",
+            description=(
+                "Obtiene un resumen completo del estado de fitness del atleta incluyendo "
+                "CTL (Chronic Training Load/Forma), ATL (Acute Training Load/Fatiga), "
+                "TSB (Training Stress Balance), forma física actual y tendencias."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "athlete_name": {
+                        "type": "string",
+                        "description": "Nombre del atleta"
+                    },
+                    "start_date": {
+                        "type": "string",
+                        "description": "Fecha de inicio en formato YYYY-MM-DD (default: hace 90 días)"
+                    },
+                    "end_date": {
+                        "type": "string",
+                        "description": "Fecha de fin en formato YYYY-MM-DD (default: hoy)"
+                    }
+                },
+                "required": []
+            }
+        ),
+        Tool(
+            name="update_wellness_data",
+            description=(
+                "Actualiza o registra datos de wellness/bienestar para un atleta. "
+                "Puedes registrar peso, HRV, sueño, estado de ánimo, fatiga, etc. "
+                "Útil para seguimiento diario automatizado."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "athlete_name": {
+                        "type": "string",
+                        "description": "Nombre del atleta"
+                    },
+                    "date": {
+                        "type": "string",
+                        "description": "Fecha en formato YYYY-MM-DD (default: hoy)"
+                    },
+                    "weight": {
+                        "type": "number",
+                        "description": "Peso en kilogramos (ej: 72.5)"
+                    },
+                    "restingHR": {
+                        "type": "integer",
+                        "description": "Frecuencia cardíaca en reposo (bpm)"
+                    },
+                    "hrv": {
+                        "type": "number",
+                        "description": "HRV rMSSD en milisegundos"
+                    },
+                    "sleepSecs": {
+                        "type": "integer",
+                        "description": "Segundos de sueño (ej: 28800 para 8 horas)"
+                    },
+                    "sleepQuality": {
+                        "type": "number",
+                        "description": "Calidad del sueño (1-5, donde 5 es excelente)"
+                    },
+                    "fatigue": {
+                        "type": "number",
+                        "description": "Nivel de fatiga (1-5, donde 1 es descansado y 5 muy fatigado)"
+                    },
+                    "mood": {
+                        "type": "number",
+                        "description": "Estado de ánimo (1-5, donde 5 es excelente)"
+                    },
+                    "motivation": {
+                        "type": "number",
+                        "description": "Nivel de motivación (1-5, donde 5 es máxima motivación)"
+                    },
+                    "stress": {
+                        "type": "number",
+                        "description": "Nivel de estrés (1-5, donde 5 es muy estresado)"
+                    },
+                    "soreness": {
+                        "type": "number",
+                        "description": "Nivel de agujetas (1-5, donde 5 es muy dolorido)"
+                    },
+                    "notes": {
+                        "type": "string",
+                        "description": "Notas o comentarios adicionales"
+                    }
+                },
+                "required": []
+            }
+        ),
+        Tool(
+            name="create_workout",
+            description=(
+                "Crea un entrenamiento planificado en el calendario del atleta. "
+                "Puedes especificar tipo de deporte, duración, carga de entrenamiento y descripción."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "athlete_name": {
+                        "type": "string",
+                        "description": "Nombre del atleta"
+                    },
+                    "date": {
+                        "type": "string",
+                        "description": "Fecha del entrenamiento en formato YYYY-MM-DD"
+                    },
+                    "type": {
+                        "type": "string",
+                        "description": "Tipo de deporte: 'Ride' (ciclismo), 'Run' (carrera), 'Swim' (natación), etc.",
+                        "enum": ["Ride", "Run", "Swim", "Walk", "Hike", "VirtualRide", "Other"]
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Nombre del entrenamiento (ej: '4x8min Z4 intervals')"
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "Descripción detallada del entrenamiento"
+                    },
+                    "moving_time": {
+                        "type": "integer",
+                        "description": "Duración en segundos (ej: 3600 para 1 hora)"
+                    },
+                    "training_load": {
+                        "type": "integer",
+                        "description": "Carga de entrenamiento esperada (TSS/load)"
+                    }
+                },
+                "required": ["date", "type"]
+            }
+        ),
+        Tool(
+            name="get_power_curve",
+            description=(
+                "Obtiene la curva de potencia, pace y frecuencia cardíaca del atleta, "
+                "mostrando los mejores esfuerzos para diferentes duraciones (desde 1 seg hasta 4 horas). "
+                "Útil para analizar progreso y establecer zonas de entrenamiento."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "athlete_name": {
+                        "type": "string",
+                        "description": "Nombre del atleta"
+                    }
+                },
+                "required": []
+            }
+        )
+    ]
+
+
+@server.call_tool()
+async def call_tool(name: str, arguments: dict) -> Sequence[TextContent]:
+    """Ejecuta una herramienta específica"""
+    
+    if name == "list_athletes":
+        return [TextContent(
+            type="text",
+            text=list_available_athletes()
+        )]
+    
+    # Para todas las demás herramientas, necesitamos athlete_name
+    athlete_name = arguments.get("athlete_name")
+    
+    # Si solo hay un atleta configurado, usar ese por defecto
+    if not athlete_name and len(ATHLETES) == 1:
+        athlete_name = list(ATHLETES.keys())[0]
+        logger.info(f"Usando atleta por defecto: {athlete_name}")
+    
+    if not athlete_name:
+        return [TextContent(
+            type="text",
+            text=f"Error: Se requiere el parámetro 'athlete_name'. Atletas disponibles: {', '.join(ATHLETES.keys())}"
+        )]
+    
+    try:
+        athlete_config = get_athlete_config(athlete_name)
+        athlete_id = athlete_config["athlete_id"]
+        api_key = athlete_config["api_key"]
+    except ValueError as e:
+        return [TextContent(type="text", text=str(e))]
+    
+    # Headers para la API - Basic Auth con username "API_KEY" y password api_key
+    credentials = base64.b64encode(f"API_KEY:{api_key}".encode()).decode()
+    headers = {
+        "Authorization": f"Basic {credentials}",
+        "Accept": "application/json"
+    }
+    
+    try:
+        async with httpx.AsyncClient() as client:
+            
+            if name == "get_activities":
+                # Configurar fechas por defecto
+                end_date = arguments.get("end_date") or datetime.now().strftime("%Y-%m-%d")
+                start_date = arguments.get("start_date") or (
+                    datetime.now() - timedelta(days=30)
+                ).strftime("%Y-%m-%d")
+                limit = arguments.get("limit", 10)
+                include_unnamed = arguments.get("include_unnamed", False)
+                
+                url = f"{API_BASE_URL}/athlete/{athlete_id}/activities"
+                params = {
+                    "oldest": start_date,
+                    "newest": end_date
+                }
+                
+                response = await client.get(url, headers=headers, params=params)
+                response.raise_for_status()
+                activities = response.json()
+                
+                # Filtrar actividades sin nombre si es necesario
+                if not include_unnamed:
+                    activities = [a for a in activities if a.get("name")]
+                
+                # Limitar resultados
+                activities = activities[:limit]
+                
+                result = f"Actividades de {athlete_config['name']} ({start_date} a {end_date}):\n\n"
+                result += f"Total de actividades: {len(activities)}\n\n"
+                
+                for activity in activities:
+                    result += f"ID: {activity.get('id')}\n"
+                    result += f"Nombre: {activity.get('name', 'Sin nombre')}\n"
+                    result += f"Tipo: {activity.get('type', 'N/A')}\n"
+                    result += f"Fecha: {activity.get('start_date_local', 'N/A')}\n"
+                    if activity.get('distance'):
+                        result += f"Distancia: {activity.get('distance')/1000:.2f} km\n"
+                    if activity.get('moving_time'):
+                        result += f"Tiempo: {activity.get('moving_time')//60} min\n"
+                    if activity.get('icu_training_load'):
+                        result += f"Carga de entrenamiento: {activity.get('icu_training_load')}\n"
+                    result += "\n"
+                
+                return [TextContent(type="text", text=result)]
+            
+            elif name == "get_activity_details":
+                activity_id = arguments.get("activity_id")
+                url = f"{API_BASE_URL}/activity/{activity_id}"
+                
+                response = await client.get(url, headers=headers)
+                response.raise_for_status()
+                activity = response.json()
+                
+                result = f"Detalles de la actividad de {athlete_config['name']}:\n\n"
+                result += json.dumps(activity, indent=2, ensure_ascii=False)
+                
+                return [TextContent(type="text", text=result)]
+            
+            elif name == "get_activity_intervals":
+                activity_id = arguments.get("activity_id")
+                url = f"{API_BASE_URL}/activity/{activity_id}/intervals"
+                
+                response = await client.get(url, headers=headers)
+                response.raise_for_status()
+                intervals = response.json()
+                
+                result = f"Intervalos de la actividad de {athlete_config['name']}:\n\n"
+                result += json.dumps(intervals, indent=2, ensure_ascii=False)
+                
+                return [TextContent(type="text", text=result)]
+            
+            elif name == "get_wellness_data":
+                end_date = arguments.get("end_date") or datetime.now().strftime("%Y-%m-%d")
+                start_date = arguments.get("start_date") or (
+                    datetime.now() - timedelta(days=30)
+                ).strftime("%Y-%m-%d")
+                
+                url = f"{API_BASE_URL}/athlete/{athlete_id}/wellness"
+                params = {
+                    "oldest": start_date,
+                    "newest": end_date
+                }
+                
+                response = await client.get(url, headers=headers, params=params)
+                response.raise_for_status()
+                wellness = response.json()
+                
+                result = f"Datos de wellness de {athlete_config['name']} ({start_date} a {end_date}):\n\n"
+                result += json.dumps(wellness, indent=2, ensure_ascii=False)
+                
+                return [TextContent(type="text", text=result)]
+            
+            elif name == "get_events":
+                end_date = arguments.get("end_date") or (
+                    datetime.now() + timedelta(days=30)
+                ).strftime("%Y-%m-%d")
+                start_date = arguments.get("start_date") or datetime.now().strftime("%Y-%m-%d")
+                
+                url = f"{API_BASE_URL}/athlete/{athlete_id}/events"
+                params = {
+                    "oldest": start_date,
+                    "newest": end_date
+                }
+                
+                response = await client.get(url, headers=headers, params=params)
+                response.raise_for_status()
+                events = response.json()
+                
+                result = f"Eventos de {athlete_config['name']} ({start_date} a {end_date}):\n\n"
+                result += json.dumps(events, indent=2, ensure_ascii=False)
+                
+                return [TextContent(type="text", text=result)]
+            
+            elif name == "get_event_by_id":
+                event_id = arguments.get("event_id")
+                url = f"{API_BASE_URL}/athlete/{athlete_id}/events/{event_id}"
+                
+                response = await client.get(url, headers=headers)
+                response.raise_for_status()
+                event = response.json()
+                
+                result = f"Detalles del evento de {athlete_config['name']}:\n\n"
+                result += json.dumps(event, indent=2, ensure_ascii=False)
+                
+                return [TextContent(type="text", text=result)]
+            
+            # ========== NUEVAS FUNCIONALIDADES - FASE 1 ==========
+            
+            elif name == "get_athlete_summary":
+                end_date = arguments.get("end_date") or datetime.now().strftime("%Y-%m-%d")
+                start_date = arguments.get("start_date") or (
+                    datetime.now() - timedelta(days=90)
+                ).strftime("%Y-%m-%d")
+                
+                url = f"{API_BASE_URL}/athlete/{athlete_id}/athlete-summary"
+                params = {
+                    "start": start_date,
+                    "end": end_date
+                }
+                
+                response = await client.get(url, headers=headers, params=params)
+                response.raise_for_status()
+                summary = response.json()
+                
+                result = f"Resumen de Fitness de {athlete_config['name']} ({start_date} a {end_date}):\n\n"
+                
+                # CTL, ATL, TSB
+                if 'ctl' in summary:
+                    result += f"CTL (Forma/Chronic Training Load): {summary['ctl']:.1f}\n"
+                if 'atl' in summary:
+                    result += f"ATL (Fatiga/Acute Training Load): {summary['atl']:.1f}\n"
+                if 'tsb' in summary:
+                    tsb = summary['tsb']
+                    result += f"TSB (Balance): {tsb:.1f}"
+                    if tsb > 25:
+                        result += " - Posible pérdida de forma"
+                    elif tsb > 5:
+                        result += " - Buena forma, listo para competir"
+                    elif tsb > -10:
+                        result += " - Forma óptima"
+                    elif tsb > -30:
+                        result += " - Carga moderada"
+                    else:
+                        result += " - Alta fatiga, riesgo de sobreentrenamiento"
+                    result += "\n"
+                
+                result += "\n"
+                
+                # FTP / Umbrales
+                if 'ftp' in summary:
+                    result += f"FTP: {summary['ftp']} W\n"
+                if 'ftpWkg' in summary:
+                    result += f"FTP/kg: {summary['ftpWkg']:.2f} W/kg\n"
+                if 'threshold_pace' in summary:
+                    result += f"Pace umbral: {summary['threshold_pace']}\n"
+                
+                result += "\n" + json.dumps(summary, indent=2, ensure_ascii=False)
+                
+                return [TextContent(type="text", text=result)]
+            
+            elif name == "update_wellness_data":
+                date = arguments.get("date") or datetime.now().strftime("%Y-%m-%d")
+                
+                # Construir el payload solo con los campos proporcionados
+                wellness_data = {"id": date}
+                
+                # Mapear campos opcionales
+                field_mapping = {
+                    "weight": "weight",
+                    "restingHR": "restingHR",
+                    "hrv": "hrv",
+                    "sleepSecs": "sleepSecs",
+                    "sleepQuality": "sleepQuality",
+                    "fatigue": "fatigue",
+                    "mood": "mood",
+                    "motivation": "motivation",
+                    "stress": "stress",
+                    "soreness": "soreness",
+                    "notes": "notes"
+                }
+                
+                for arg_key, api_key in field_mapping.items():
+                    if arg_key in arguments and arguments[arg_key] is not None:
+                        wellness_data[api_key] = arguments[arg_key]
+                
+                if len(wellness_data) == 1:  # Solo tiene el id
+                    return [TextContent(
+                        type="text",
+                        text="Error: Debes proporcionar al menos un campo de wellness para actualizar"
+                    )]
+                
+                url = f"{API_BASE_URL}/athlete/{athlete_id}/wellness-bulk"
+                
+                response = await client.put(
+                    url, 
+                    headers={**headers, "Content-Type": "application/json"},
+                    json=[wellness_data]
+                )
+                response.raise_for_status()
+                
+                result = f"Datos de wellness actualizados para {athlete_config['name']} ({date}):\n\n"
+                for key, value in wellness_data.items():
+                    if key != "id":
+                        result += f"• {key}: {value}\n"
+                
+                return [TextContent(type="text", text=result)]
+            
+            elif name == "create_workout":
+                date = arguments.get("date")
+                workout_type = arguments.get("type", "Ride")
+                name = arguments.get("name", "Entrenamiento")
+                description = arguments.get("description", "")
+                moving_time = arguments.get("moving_time")
+                training_load = arguments.get("training_load")
+                
+                if not date:
+                    return [TextContent(
+                        type="text",
+                        text="Error: Se requiere la fecha del entrenamiento (formato YYYY-MM-DD)"
+                    )]
+                
+                # Construir el payload del workout
+                workout_data = {
+                    "start_date_local": f"{date}T00:00:00",
+                    "category": "WORKOUT",
+                    "type": workout_type,
+                    "name": name
+                }
+                
+                if description:
+                    workout_data["description"] = description
+                if moving_time:
+                    workout_data["moving_time"] = moving_time
+                if training_load:
+                    workout_data["icu_training_load"] = training_load
+                
+                url = f"{API_BASE_URL}/athlete/{athlete_id}/events"
+                
+                response = await client.post(
+                    url,
+                    headers={**headers, "Content-Type": "application/json"},
+                    json=workout_data
+                )
+                response.raise_for_status()
+                created_event = response.json()
+                
+                result = f"Entrenamiento creado para {athlete_config['name']}:\n\n"
+                result += f"Fecha: {date}\n"
+                result += f"Tipo: {workout_type}\n"
+                result += f"Nombre: {name}\n"
+                if description:
+                    result += f"Descripción: {description}\n"
+                if moving_time:
+                    result += f"Duración: {moving_time // 60} minutos\n"
+                if training_load:
+                    result += f"Carga planificada: {training_load}\n"
+                result += f"\nID del evento: {created_event.get('id')}\n"
+                
+                return [TextContent(type="text", text=result)]
+            
+            elif name == "get_power_curve":
+                # Endpoint correcto: /power-curves (sin extensión)
+                url = f"{API_BASE_URL}/athlete/{athlete_id}/power-curves"
+                
+                response = await client.get(url, headers=headers)
+                response.raise_for_status()
+                curves_data = response.json()
+                
+                result = f"Curva de Potencia de {athlete_config['name']}:\n\n"
+                
+                # Duraciones clave en segundos - Curva completa
+                key_durations = [
+                    (1, "1 seg"),
+                    (2, "2 seg"),
+                    (3, "3 seg"),
+                    (5, "5 seg"),
+                    (10, "10 seg"),
+                    (15, "15 seg"),
+                    (20, "20 seg"),
+                    (30, "30 seg"),
+                    (60, "1 min"),
+                    (90, "1.5 min"),
+                    (120, "2 min"),
+                    (180, "3 min"),
+                    (240, "4 min"),
+                    (300, "5 min"),
+                    (360, "6 min"),
+                    (420, "7 min"),
+                    (480, "8 min"),
+                    (600, "10 min"),
+                    (720, "12 min"),
+                    (900, "15 min"),
+                    (1200, "20 min"),
+                    (1800, "30 min"),
+                    (2400, "40 min"),
+                    (3000, "50 min"),
+                    (3600, "1 hora"),
+                    (5400, "1.5 horas"),
+                    (7200, "2 horas"),
+                    (10800, "3 horas"),
+                    (14400, "4 horas")
+                ]
+                
+                # Procesar la respuesta
+                if isinstance(curves_data, dict):
+                    if 'watts' in curves_data and curves_data['watts']:
+                        result += "POTENCIA (Watts):\n"
+                        watts = curves_data['watts']
+                        
+                        for seconds, label in key_durations:
+                            if str(seconds) in watts and watts[str(seconds)] is not None:
+                                result += f"  • {label}: {watts[str(seconds)]} W\n"
+                    
+                    if 'wattsKg' in curves_data and curves_data['wattsKg']:
+                        result += "\nPOTENCIA por KG (W/kg):\n"
+                        watts_kg = curves_data['wattsKg']
+                        
+                        for seconds, label in key_durations:
+                            if str(seconds) in watts_kg and watts_kg[str(seconds)] is not None:
+                                result += f"  • {label}: {watts_kg[str(seconds)]:.2f} W/kg\n"
+                    
+                    if 'hr' in curves_data and curves_data['hr']:
+                        result += "\nFRECUENCIA CARDIACA (bpm):\n"
+                        hr = curves_data['hr']
+                        
+                        for seconds, label in key_durations:
+                            if str(seconds) in hr and hr[str(seconds)] is not None:
+                                result += f"  • {label}: {hr[str(seconds)]} bpm\n"
+                    
+                    if 'pace' in curves_data and curves_data['pace']:
+                        result += "\nPACE (seg/km):\n"
+                        pace = curves_data['pace']
+                        
+                        for seconds, label in key_durations:
+                            if str(seconds) in pace and pace[str(seconds)] is not None:
+                                pace_seconds = pace[str(seconds)]
+                                pace_min = int(pace_seconds // 60)
+                                pace_sec = int(pace_seconds % 60)
+                                result += f"  • {label}: {pace_min}:{pace_sec:02d} min/km\n"
+                
+                else:
+                    result += "Formato de respuesta inesperado.\n"
+                    result += json.dumps(curves_data, indent=2, ensure_ascii=False)
+                
+                return [TextContent(type="text", text=result)]
+            
             else:
-                message = f"Event {action} successfully at {start_date}"
-        except ValueError as e:
-            message = f"Error: {e}"
-    return message
+                return [TextContent(
+                    type="text",
+                    text=f"Herramienta desconocida: {name}"
+                )]
+                
+    except httpx.HTTPError as e:
+        logger.error(f"Error HTTP: {e}")
+        return [TextContent(
+            type="text",
+            text=f"Error al conectar con Intervals.icu: {str(e)}"
+        )]
+    except Exception as e:
+        logger.error(f"Error inesperado: {e}")
+        return [TextContent(
+            type="text",
+            text=f"Error: {str(e)}"
+        )]
 
 
-# Run the server
+async def main():
+    """Punto de entrada principal del servidor"""
+    from mcp.server.stdio import stdio_server
+    
+    async with stdio_server() as (read_stream, write_stream):
+        logger.info("Servidor Intervals.icu MCP iniciado")
+        logger.info(f"Atletas configurados: {len(ATHLETES)}")
+        logger.info("Funcionalidades disponibles: Fase 1 completa (4 nuevas herramientas)")
+        await server.run(
+            read_stream,
+            write_stream,
+            server.create_initialization_options()
+        )
+
+
 if __name__ == "__main__":
-    mcp.run()
+    asyncio.run(main())
